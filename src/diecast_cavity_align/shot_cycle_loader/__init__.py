@@ -8,7 +8,11 @@ from .models import (
     ShotLoaderConfig,
     WatermarkWindow,
 )
-from .service import ShotCycleLoader
+from .service import (
+    ShotCycleLoader,
+    extract_cavity_id,
+    normalize_cavity_id,
+)
 
 __all__ = [
     "CavityReading",
@@ -18,4 +22,6 @@ __all__ = [
     "ShotFlags",
     "ShotLoaderConfig",
     "WatermarkWindow",
+    "extract_cavity_id",
+    "normalize_cavity_id",
 ]

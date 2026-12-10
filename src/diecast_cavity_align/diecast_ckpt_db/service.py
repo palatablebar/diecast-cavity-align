@@ -91,6 +91,19 @@ class DiecastCheckpointStore:
             (event_type, rule_version, batch_key, json.dumps(detail, sort_keys=True), ts),
         )
 
+    def log_audit_event(
+        self,
+        event_type: str,
+        rule_version: str,
+        batch_key: str,
+        detail: dict[str, Any] | None = None,
+    ) -> int:
+        """Append a standalone audit event (e.g. a cavity arbitration credential)."""
+        now = _now_ms()
+        with self._write_tx() as cur:
+            self._log_audit(cur, event_type, rule_version, batch_key, detail or {}, now)
+            return int(cur.execute("SELECT last_insert_rowid() AS rid").fetchone()["rid"])
+
     def register_rule_version(
         self, version: str, target_flux_kw_m2: float, target_temp_c: float, max_grad_norm: float,
         drift_sigma_limit: float, max_z_clip: float = 6.0, activate: bool = True, note: str = "",

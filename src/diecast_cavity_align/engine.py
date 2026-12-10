@@ -7,6 +7,12 @@ import threading
 from typing import Any, Iterable, Mapping
 
 from diecast_cavity_align.cavity_flux_norm import CavityFluxNormalizer, FluxNormConfig
+from diecast_cavity_align.cavity_mix_arbiter import (
+    ArbiterConfig,
+    CavityMixArbiter,
+    CavitySampleLedger,
+    MixArbitrationReport,
+)
 from diecast_cavity_align.cavity_replay_bench import CavityReplayBench
 from diecast_cavity_align.coldshut_drift_gate import ColdShutDriftGate, DriftGateConfig
 from diecast_cavity_align.cooling_grad_sched import CoolingGradientScheduler, CoolingLoopRule
@@ -20,6 +26,7 @@ class DiecastAlignmentEngine:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._lock = threading.RLock()
+        self._db_path = db_path
         self._store = DiecastCheckpointStore(db_path=db_path)
         self._loader = ShotCycleLoader()
         self._bench = CavityReplayBench()
@@ -28,12 +35,24 @@ class DiecastAlignmentEngine:
         self._reducer = DieZoneReducer(self._rule.version, self._rule.target_flux_kw_m2)
         self._scheduler = CoolingGradientScheduler(self._build_cooling_rule(self._rule))
         self._gate = self._build_gate(self._rule)
+        # Durable family-mold cavity sample ledger + arbitration authority. The
+        # ledger shares the same SQLite file as the checkpoint store so file-based
+        # deployments recover received cavity samples after a power restart.
+        self._cavity_ledger = CavitySampleLedger(db_path=db_path)
+        self._cavity_arbiter = CavityMixArbiter(
+            config=ArbiterConfig.from_rule(self._rule),
+            ledger=self._cavity_ledger,
+            loader=self._loader,
+        )
         self._last_watermark_ms = 0
         self._restore_from_latest_checkpoint()
 
     def close(self) -> None:
         with self._lock:
-            self._store.close()
+            try:
+                self._cavity_ledger.close()
+            finally:
+                self._store.close()
 
     @property
     def active_rule(self) -> DieRuleRecord:
@@ -70,6 +89,37 @@ class DiecastAlignmentEngine:
         self._reducer.reset_for_rule(rule.version, rule.target_flux_kw_m2)
         self._scheduler.switch_rule_version(self._build_cooling_rule(rule), restore_flows={}, restore_step=0)
         self._gate = self._build_gate(rule)
+        self._cavity_arbiter = CavityMixArbiter(
+            config=ArbiterConfig.from_rule(rule),
+            ledger=self._cavity_ledger,
+            loader=self._loader,
+        )
+
+    def _log_cavity_arbitration(self, report: MixArbitrationReport) -> None:
+        """Append the cavity ruling credential to the main audit event stream."""
+        try:
+            self._store.log_audit_event(
+                "CAVITY_MIX_ARBITRATED",
+                report.rule_version,
+                report.batch_key,
+                {
+                    "logical_batch_id": report.logical_batch_id,
+                    "decision": report.decision.mode,
+                    "requested_packing_mode": report.packing_mode,
+                    "equivalence_passed": report.equivalence_passed,
+                    "order_invariance_verified": report.order_invariance_verified,
+                    "cavity_count": len(report.cavities),
+                    "report_digest": report.report_digest,
+                    "receipt_id": report.receipt_id,
+                    "cross_talk_risk": report.cross_talk.risk_score,
+                    "reasons": list(report.decision.reasons),
+                    "counts": report.counts,
+                },
+            )
+        except Exception:
+            # Audit logging must never block the ingestion path; the ledger
+            # receipt itself remains the durable per-batch credential.
+            pass
 
     def _restore_from_latest_checkpoint(self) -> None:
         ckpt = self._store.get_latest_checkpoint(self._rule.version)
@@ -101,12 +151,104 @@ class DiecastAlignmentEngine:
             self._sync_components_to_rule(rule)
             return rule.to_dict()
 
+    def _run_cavity_arbitration(
+        self,
+        loaded,
+        *,
+        batch_key: str,
+        packing_mode: str | None = None,
+        logical_batch_id: str = "",
+        fragment_seq: int = 0,
+        fragment_total: int = 1,
+        cavity_order: list[str] | tuple[str, ...] | None = None,
+        adjacency: Any = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Run the per-cavity arbitration layer and shape the response extensions."""
+        report = self._cavity_arbiter.arbitrate_loaded(
+            loaded,
+            batch_key=batch_key,
+            logical_batch_id=logical_batch_id or "",
+            packing_mode=packing_mode or "auto",
+            fragment_seq=int(fragment_seq or 0),
+            fragment_total=int(fragment_total or 1),
+            cavity_order=cavity_order,
+            adjacency=adjacency,
+            persist=persist,
+        )
+        self._log_cavity_arbitration(report)
+        payload = report.to_dict()
+        return {
+            "cavity_arbitration": payload,
+            "cavity_mix": payload,
+            "mix_arbitration": payload["evidence"],
+            "cavity_reports": payload["cavity_reports"],
+            "cavity_results": payload["cavity_reports"],
+            "cavity_verdicts": payload["cavity_reports"],
+            "per_cavity": payload["cavity_reports"],
+            "cavity_valve_settings": payload["cavity_valve_settings"],
+            "cavity_coldshut": payload["cavity_coldshut"],
+            "cavity_count": payload["cavity_count"],
+            "cavity_equivalence_passed": payload["equivalence_passed"],
+            "cavity_decision": payload["decision"]["mode"],
+        }
+
+    def arbitrate_cavity_batch(
+        self,
+        readings: Iterable[CavityReading | Mapping[str, Any]],
+        *,
+        batch_key: str = "cavity-batch",
+        watermark_ts_ms: int | None = None,
+        packing_mode: str | None = None,
+        logical_batch_id: str = "",
+        fragment_seq: int = 0,
+        fragment_total: int = 1,
+        cavity_order: list[str] | tuple[str, ...] | None = None,
+        adjacency: Any = None,
+    ) -> dict[str, Any]:
+        """Cavity-only arbitration entry (no legacy global checkpoint commit)."""
+        with self._lock:
+            report = self._cavity_arbiter.arbitrate(
+                readings,
+                batch_key=batch_key,
+                logical_batch_id=logical_batch_id,
+                watermark_ts_ms=watermark_ts_ms,
+                packing_mode=packing_mode or "auto",
+                fragment_seq=fragment_seq,
+                fragment_total=fragment_total,
+                cavity_order=cavity_order,
+                adjacency=adjacency,
+                persist=True,
+            )
+            self._log_cavity_arbitration(report)
+            return report.to_dict()
+
+    def reconcile_cavity_ledger(self, logical_batch_id: str = "") -> dict[str, Any]:
+        """Rebuild per-cavity conclusions from the durable ledger after restart."""
+        with self._lock:
+            report = self._cavity_arbiter.reconcile(logical_batch_id)
+            return report.to_dict()
+
+    # Descriptive method aliases for alternative integrator naming.
+    process_cavity_batch = arbitrate_cavity_batch
+    submit_cavity_mix = arbitrate_cavity_batch
+    arbitrate_cavity = arbitrate_cavity_batch
+    arbitrate = arbitrate_cavity_batch
+    reconcile_cavities = reconcile_cavity_ledger
+
     def process_shot_batch(
         self,
         batch_key: str,
         readings: Iterable[CavityReading | Mapping[str, Any]],
         watermark_ts_ms: int | None = None,
         expected_revision: int | None = None,
+        packing_mode: str | None = None,
+        logical_batch_id: str = "",
+        fragment_seq: int = 0,
+        fragment_total: int = 1,
+        cavity_order: list[str] | tuple[str, ...] | None = None,
+        adjacency: Any = None,
+        cavity_arbitration: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
             raw_list = list(readings)
@@ -118,6 +260,19 @@ class DiecastAlignmentEngine:
             loaded = self._loader.load_batch(raw_list, window=window, batch_key=batch_key)
             latest_ckpt = self._store.get_latest_checkpoint(self._rule.version)
             exp_rev = (latest_ckpt.revision if latest_ckpt else 0) if expected_revision is None else int(expected_revision)
+
+            cavity_extra: dict[str, Any] = {}
+            if cavity_arbitration:
+                cavity_extra = self._run_cavity_arbitration(
+                    loaded,
+                    batch_key=batch_key,
+                    packing_mode=packing_mode,
+                    logical_batch_id=logical_batch_id,
+                    fragment_seq=fragment_seq,
+                    fragment_total=fragment_total,
+                    cavity_order=cavity_order,
+                    adjacency=adjacency,
+                )
 
             existing = {c.batch_key: c for c in self._store.list_commits(self._rule.version)}
             if batch_key in existing and existing[batch_key].payload_digest == loaded.batch_digest:
@@ -135,6 +290,7 @@ class DiecastAlignmentEngine:
                     "overall_action": report.overall_action.value,
                     "zone_summaries": {z: s.to_dict() for z, s in summaries.items()},
                     "gate_report": report.to_dict(), "flow_state": self._scheduler.snapshot_state().to_dict(),
+                    **cavity_extra,
                 }
 
             norm_result = self._normalizer.normalize_batch(loaded.accepted, masked_readings=loaded.masked_out)
@@ -172,6 +328,7 @@ class DiecastAlignmentEngine:
                 "zone_summaries": {z: s.to_dict() for z, s in summaries.items()},
                 "gradient_steps": {z: st.to_dict() for z, st in grad_steps.items()},
                 "gate_report": gate_report.to_dict(), "flow_state": flow_snapshot,
+                **cavity_extra,
             }
 
     def rollback_rule_version(self, target_version: str, reason: str = "") -> dict[str, Any]:

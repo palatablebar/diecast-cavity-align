@@ -135,17 +135,21 @@ class DieZoneReducer:
                 retracted,
             )
 
+    def add_reading(self, reading: CavityReading) -> None:
+        """Validate and add one reading to its zone accumulator without summarizing."""
+        if reading.flag != ShotFlags.NORMAL:
+            return
+        if not (math.isfinite(reading.flux_kw_m2) and math.isfinite(reading.mold_temp_c) and math.isfinite(reading.coolant_flow_lpm)):
+            return
+        if reading.rule_version != self._rule_version:
+            raise RuleVersionMismatchError(
+                f"Reading {reading.shot_id} rule_version={reading.rule_version} != {self._rule_version}"
+            )
+        self._add_point(reading.zone_id, reading.flux_kw_m2, reading.mold_temp_c, reading.coolant_flow_lpm)
+
     def ingest_readings(self, readings: Iterable[CavityReading]) -> dict[str, ZoneThermalSummary]:
         for reading in readings:
-            if reading.flag != ShotFlags.NORMAL:
-                continue
-            if not (math.isfinite(reading.flux_kw_m2) and math.isfinite(reading.mold_temp_c) and math.isfinite(reading.coolant_flow_lpm)):
-                continue
-            if reading.rule_version != self._rule_version:
-                raise RuleVersionMismatchError(
-                    f"Reading {reading.shot_id} rule_version={reading.rule_version} != {self._rule_version}"
-                )
-            self._add_point(reading.zone_id, reading.flux_kw_m2, reading.mold_temp_c, reading.coolant_flow_lpm)
+            self.add_reading(reading)
         return self.summarize_all()
 
     def ingest_normalized_samples(self, samples: Iterable[NormalizedFluxSample]) -> dict[str, ZoneThermalSummary]:

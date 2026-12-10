@@ -75,8 +75,12 @@ class CavityReading:
     coolant_flow_lpm: float
     flag: ShotFlags = ShotFlags.NORMAL
     rule_version: str = "v1"
+    # Product-cavity identity in a family mold (家庭模多腔). Every reading belongs
+    # to exactly one physical mold cavity; absent values collapse to the legacy
+    # single-cavity default so v1 payloads keep their original semantics.
+    cavity_id: str = "default"
 
-    def canonical_key(self) -> tuple[int, str, str, str, str]:
+    def canonical_key(self) -> tuple[int, str, str, str, str, str]:
         """Return deterministic ordering key independent of shard arrival order."""
         return (
             self.event_ts_ms,
@@ -84,6 +88,7 @@ class CavityReading:
             self.zone_id,
             self.channel_id,
             self.shard_id,
+            str(self.cavity_id),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -95,6 +100,7 @@ class CavityReading:
             "shard_id": self.shard_id,
             "zone_id": self.zone_id,
             "channel_id": self.channel_id,
+            "cavity_id": self.cavity_id,
             "cavity_role": self.cavity_role.value,
             "flux_kw_m2": self.flux_kw_m2,
             "mold_temp_c": self.mold_temp_c,

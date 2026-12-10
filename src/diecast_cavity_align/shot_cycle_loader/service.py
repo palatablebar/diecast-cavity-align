@@ -27,6 +27,38 @@ INACTIVE_FLAGS = frozenset(
     }
 )
 
+# Accepted request-field aliases for the family-mold product cavity identity.
+CAVITY_ID_FIELDS = (
+    "cavity_id",
+    "cavity_code",
+    "cavity",
+    "mold_cavity",
+    "cavity_no",
+    "cavity_index",
+)
+
+
+def normalize_cavity_id(raw: Any, default: str = "default") -> str:
+    """Normalize a cavity identifier (string or numeric index) to a stable string."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return f"cavity-{raw}"
+    if isinstance(raw, float) and raw.is_integer():
+        return f"cavity-{int(raw)}"
+    text = str(raw).strip()
+    return text or default
+
+
+def extract_cavity_id(payload: Mapping[str, Any], default: str = "default") -> str:
+    """Read the cavity identity from any supported request field alias."""
+    for field in CAVITY_ID_FIELDS:
+        if field in payload and payload[field] is not None:
+            return normalize_cavity_id(payload[field], default)
+    return default
+
 
 class ShotCycleLoader:
     """Loads raw die-casting cavity telemetry into canonically ordered, masked batches."""
@@ -69,6 +101,7 @@ class ShotCycleLoader:
             coolant_flow_lpm=float(payload["coolant_flow_lpm"]),
             flag=flag,
             rule_version=str(payload.get("rule_version", default_rule_version)),
+            cavity_id=extract_cavity_id(payload),
         )
 
     def is_masked_reading(self, reading: CavityReading) -> bool:
@@ -126,7 +159,7 @@ class ShotCycleLoader:
         duplicate_dropped = 0
 
         for reading in parsed:
-            dedup_key = (reading.shot_id, reading.zone_id, reading.channel_id)
+            dedup_key = (reading.cavity_id, reading.shot_id, reading.zone_id, reading.channel_id)
             if dedup_key in seen_keys:
                 duplicate_dropped += 1
                 continue
@@ -203,6 +236,7 @@ class ShotCycleLoader:
         """Compute deterministic SHA-256 digest over accepted active readings."""
         canonical_rows = [
             [
+                r.cavity_id,
                 r.event_ts_ms,
                 r.shot_id,
                 r.zone_id,

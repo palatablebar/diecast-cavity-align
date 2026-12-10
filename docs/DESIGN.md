@@ -18,18 +18,22 @@
 七个独立业务子包位于 `src/diecast_cavity_align/`，严格维持单向无环依赖，跨模块仅允许导入公开契约（`models.py`、`service.py`、`__init__.py`）：
 
 ```text
-Level 0:  shot_cycle_loader          diecast_ckpt_db
-                 |                          |
-Level 1:  cavity_flux_norm                  |
-                 |                          |
-Level 2:  die_zone_reducer                  |
-               /    \                       |
-Level 3: cooling_grad_sched  coldshut_drift_gate
-               \        |       /           |
-Level 4:       cavity_replay_bench <--------+
-                        |
+Level 0:  shot_cycle_loader          diecast_ckpt_db          cavity_mix_arbiter/ledger
+                 |                          |                          |
+Level 1:  cavity_flux_norm                  |                          |
+                 |                          |                          |
+Level 2:  die_zone_reducer                  |                          |
+               /    \                       |                          |
+Level 3: cooling_grad_sched  coldshut_drift_gate                     |
+               \        |       /           |                          |
+Level 4:       cavity_replay_bench <--------+                          |
+                        |                                               |
+Level 5:               cavity_mix_arbiter (models/service/scenario/perf/replay)
+                        |  (depends on Level 0-3; owns cavity_sample_ledger)
 Top:                engine.py -> cli.py / http_api.py
 ```
+
+`cavity_mix_arbiter` 是家庭模多腔混排的裁定层：它只通过公开契约复用 loader/reducer/scheduler/gate，不修改 v1 数值路径；`engine.py` 在原管线之外附加运行该层并把结果挂到既有 `/shots` 响应。
 
 ## 3. 核心数值不变量设计
 
@@ -71,8 +75,21 @@ Top:                engine.py -> cli.py / http_api.py
 
 - 归约器与调度器仅维护按型腔区数 `Z` 缩放的常量累加器，不保留历史全量样本列表。`benchmark_memory_scaling` 通过 `tracemalloc` 验证 `N` 与 `2N` 规模下峰值内存呈有界线性/近常量增长。
 
+### 3.8 家庭模多腔混排的按腔隔离、裁定等价与对账恢复 (`cavity_mix_arbiter`)
+
+针对“各腔喷涂节奏不同、邻腔热流互串、冷隔误报、水阀被带偏”，裁定层立下四条不变量：
+
+1. **腔槽隔离归约（cavity-routed kernel）**：所有有效读数先经同一 loader 完成水位截断、掩码剥离与规范排序，再按 `cavity_id` 分槽；每腔拥有独立的 24 位定点 `DieZoneReducer`、独立 `CoolingGradientScheduler`（该腔回路单独做加权梯度与全局 L2 限幅）和独立 `ColdShutDriftGate`（跨区中位/MAD 只在本腔区域内计算）。池化的跨腔统计仅作为“串腔证据”计算，绝不进入按腔结论，从结构上消除邻腔共享归一化、共享风险权重与共享阀范数导致的误报/带偏。
+2. **混批=逐腔整批的摘要级等价**：同一份样本集分别走“全局规范序交错流式分发（mixed runtime）”与“每腔独立整批内核（split reference）”两条代码路径，逐腔比较 `DieZoneReducer.global_state_digest()`、各区域均值/方差、阀流与冷隔概率；并以固定种子对到达顺序做一次确定性洗牌复检。只有全部腔 `digest_match && max_delta<=1e-9 && status_match` 时 `equivalence_passed=True`，报告 `report_digest` 与 SQLite 回执共同构成凭据。任意传输切分（微批/分片/乱序）因底层矩运算的交换结合律与调度加权累积不变量而得到同一结论。
+3. **污染免疫**：`dry_cycle`/`die_wash`/`warmup_pad`/`missing_sentinel`/非有限值/超量程在 loader 阶段零贡献隔离；跨批重复以 `(cavity_id, shot_id, zone_id, channel_id)` 身份键在 `cavity_sample_ledger` 内容寻址折叠，首条规范样本为对账权威，重复投递只增加 `cross_batch_duplicates` 计数，不改变重建摘要。
+4. **乱序分片与断电重启对账**：逻辑批可切为带 `fragment_seq/total` 的乱序分片，分片表记录到达序；文件库（WAL）落盘全部已收采样与回执。重启后新建 `CavityMixArbiter(db_path=...)`/`DiecastAlignmentEngine(db_path=...)` 调用 `reconcile(logical_batch_id)`，从台账重建规范 `CavityReading` 并运行同一按腔内核，输出分片齐套性、逐腔重建摘要与全量覆盖回执的核对结果；恢复结果与首次整批裁定严格一致。
+
+**裁定策略（系统裁定并留凭据）**：`auto` 模式先计算相邻腔（默认按自然序链式相邻，亦可由 `adjacency` 显式给定）热流/模温序列的正相关对分、喷涂节奏中位间隔发散度、池化门控相对按腔门控的状态分歧与池化阀控相对按腔阀设定的最大偏差；当最强相邻对风险 `risk_score>=0.55`、或严格池化误分类且对分均值≥0.25、或节奏发散≥0.45 且存在耦合时裁决 `split`（逐腔独立整批，证据隔离最干净但批碎片数=腔数），否则裁决 `mixed`（一次混装顺应节拍、碎片最少，且腔槽内核已保证等价）。调用方可用 `packing_mode=mixed|split` 强制；裁定原因码、阈值、指标与等价证明全部进入报告与 `cavity_arbitration_receipts`/`audit_events`。
+
+**性能非退化**：多腔流式路径复用同一单点评分与定点归约，每样本 Decimal 工作量与原单腔基线相同，额外状态仅为 `O(K)` 个腔级累加器/调度器；`benchmark_cavity_vs_single` 以相同读数总量、相同分块口径对比 `CavityReplayBench.benchmark_streaming`，默认阈值时间比≤3.0、峰值内存比≤2.35（K=1 同拓扑时间比≤2.0），`cavity-replay` 将其作为必过检查。
+
 ## 4. Phase-2 演进预留挂点
 
-1. **动态混合微批打包对齐（Mixed Micro-Batch Packing）**：在 `shot_cycle_loader` 预留 `channel_group_id` 扩展位，后续支持单次提交混装多套模具变长热电偶序列并按掩码边界分槽归约。
+1. **动态混合微批打包对齐（已实现：`cavity_mix_arbiter`）**：在 `shot_cycle_loader` 扩展 `cavity_id` 身份位与别名解析，支持单次提交混装多腔变长序列并按腔分槽归约；配套 mixed-vs-split 摘要等价证明、`mixed`/`split` 证据裁定、SQLite 台账对账恢复与多腔性能对拍。
 2. **双版次金丝雀影子评估（Canary Dual-Version Shadowing）**：在 `engine.py` 扩展只读影子版次管线，对新标定规则并行运行 `coldshut_drift_gate` 评估而不推进主表 `cavity_checkpoints` 修订号。
 3. **离群分片自适应降权与增量对账快照（Adaptive Outlier Downweighting）**：在 `die_zone_reducer` 与 `coldshut_drift_gate` 之间增加连续漂移衰减因子接口，结合 `diecast_ckpt_db` 支持按水位区间导出增量对账快照。

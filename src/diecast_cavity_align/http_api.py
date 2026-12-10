@@ -22,7 +22,22 @@ ROUTE_CATALOG = (
     {
         "method": "POST",
         "path": "/api/v1/diecast/shots",
-        "summary": "Submit a cavity thermocouple shot batch for alignment and checkpoint commit",
+        "summary": "Submit a cavity thermocouple shot batch for alignment, per-cavity valve/cold-shut rulings, arbitration, and checkpoint commit",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/cavity-mix",
+        "summary": "Arbitrate a family-mold multi-cavity mixed batch (mixed vs split) with per-cavity valves, cold-shut verdicts, equivalence receipt, and ledger",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/cavity-arbitrate",
+        "summary": "Alias of /api/v1/diecast/cavity-mix",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/diecast/cavity-reconcile",
+        "summary": "Rebuild and reconcile received cavity samples/fragments from the durable ledger after out-of-order split or restart",
     },
     {
         "method": "GET",
@@ -40,6 +55,16 @@ ROUTE_CATALOG = (
         "summary": "Roll back active die calibration rule version and isolate stale state",
     },
 )
+
+
+def _optional_int(payload: dict[str, Any], key: str) -> int | None:
+    value = payload.get(key)
+    return int(value) if value is not None else None
+
+
+def _optional_str(payload: dict[str, Any], key: str) -> str | None:
+    value = payload.get(key)
+    return str(value) if value is not None else None
 
 
 class DiecastHttpRouter:
@@ -84,6 +109,13 @@ class DiecastHttpRouter:
                 return HTTPStatus.BAD_REQUEST, {"error": "Invalid limit parameter"}
             return HTTPStatus.OK, self._engine.get_audit_view(limit=limit)
 
+        if verb == "GET" and path == "/api/v1/diecast/cavity-reconcile":
+            logical_id = (query.get("logical_batch_id") or [""])[0]
+            try:
+                return HTTPStatus.OK, self._engine.reconcile_cavity_ledger(logical_id)
+            except (KeyError, ValueError, TypeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid reconcile parameter: {exc}"}
+
         if verb == "POST" and path == "/api/v1/diecast/shots":
             payload, err = self._parse_json_body(body)
             if err is not None:
@@ -96,18 +128,58 @@ class DiecastHttpRouter:
                 }
             watermark = payload.get("watermark_ts_ms")
             expected_rev = payload.get("expected_revision")
+            cavity_arbitration = bool(payload.get("cavity_arbitration", True))
             try:
                 result = self._engine.process_shot_batch(
                     batch_key=batch_key,
                     readings=readings,
                     watermark_ts_ms=int(watermark) if watermark is not None else None,
                     expected_revision=int(expected_rev) if expected_rev is not None else None,
+                    packing_mode=_optional_str(payload, "packing_mode")
+                    or _optional_str(payload, "arbitration_mode"),
+                    logical_batch_id=str(payload.get("logical_batch_id", "") or ""),
+                    fragment_seq=_optional_int(payload, "fragment_seq") or 0,
+                    fragment_total=_optional_int(payload, "fragment_total") or 1,
+                    cavity_order=payload.get("cavity_order"),
+                    adjacency=payload.get("adjacency"),
+                    cavity_arbitration=cavity_arbitration,
                 )
                 return HTTPStatus.OK, result
             except (OptimisticLockError, IdempotencyConflictError) as exc:
                 return HTTPStatus.CONFLICT, {"error": str(exc)}
             except (KeyError, ValueError, TypeError) as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": f"Invalid shot payload: {exc}"}
+
+        if verb == "POST" and path in (
+            "/api/v1/diecast/cavity-mix",
+            "/api/v1/diecast/cavity-arbitrate",
+        ):
+            payload, err = self._parse_json_body(body)
+            if err is not None:
+                return HTTPStatus.BAD_REQUEST, {"error": err}
+            batch_key = str(payload.get("batch_key", "cavity-mix-batch")).strip() or "cavity-mix-batch"
+            readings = payload.get("readings")
+            if not isinstance(readings, list):
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "Payload must include list 'readings'"
+                }
+            watermark = payload.get("watermark_ts_ms")
+            try:
+                result = self._engine.arbitrate_cavity_batch(
+                    readings=readings,
+                    batch_key=batch_key,
+                    watermark_ts_ms=int(watermark) if watermark is not None else None,
+                    packing_mode=_optional_str(payload, "packing_mode")
+                    or _optional_str(payload, "arbitration_mode"),
+                    logical_batch_id=str(payload.get("logical_batch_id", "") or ""),
+                    fragment_seq=_optional_int(payload, "fragment_seq") or 0,
+                    fragment_total=_optional_int(payload, "fragment_total") or 1,
+                    cavity_order=payload.get("cavity_order"),
+                    adjacency=payload.get("adjacency"),
+                )
+                return HTTPStatus.OK, result
+            except (KeyError, ValueError, TypeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid cavity mix payload: {exc}"}
 
         if verb == "POST" and path == "/api/v1/diecast/rollback":
             payload, err = self._parse_json_body(body)
